@@ -1,0 +1,63 @@
+name: ttsim fp32 unary sweep
+# Runs ttnn 0.84.0 on the ttsim Wormhole simulator (no Tenstorrent hardware) and checks
+# 62 unary ops against float64 goldens. Results stay private as a workflow artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      ops:
+        description: "space-separated op names (blank = harness/ops.txt)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  sweep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: "1"
+      TT_METAL_SIMULATOR: ${{ github.workspace }}/sim/libttsim_wh.so
+      TT_METAL_CACHE: ${{ github.workspace }}/ttcache
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ttnn 0.84.0 + CPU torch
+        run: |
+          python3 -m venv venv && . venv/bin/activate
+          pip install --no-cache-dir ttnn==0.84.0 "torch==2.5.1+cpu" scipy --extra-index-url https://download.pytorch.org/whl/cpu
+          echo "$PWD/venv/bin" >> $GITHUB_PATH
+      - name: Fetch ttsim v1.18.0 and sfpi 8.4.0 (sha256-pinned by ttnn)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p sim ttcache
+          gh release download -R tenstorrent/ttsim v1.18.0 -p libttsim_wh.so -D sim
+          gh release download -R tenstorrent/sfpi 8.4.0 -p sfpi_8.4.0_x86_64_debian.txz
+          echo "deb11c3fa4b09345fd284fc52479a5f537885211f57dc4c28f4dc5512f65ae47  sfpi_8.4.0_x86_64_debian.txz" | sha256sum -c
+          RT=$(python -c "import os,importlib.util as u; print(os.path.dirname(u.find_spec('ttnn').origin))")/runtime
+          mkdir -p "$RT" && tar -xJf sfpi_8.4.0_x86_64_debian.txz -C "$RT"
+      - name: Smoke test (exp only)
+        timeout-minutes: 45
+        run: cd harness && python -u sweep.py ../smoke.jsonl exp
+      - name: Sweep
+        # step limit < job limit, so the encrypt + upload steps always get to run
+        timeout-minutes: 260
+        run: |
+          OPS="${{ github.event.inputs.ops }}"; [ -z "$OPS" ] && OPS="$(cat harness/ops.txt)"
+          cd harness && python -u sweep.py ../sweep_wh.jsonl $OPS
+      - name: Encrypt results (public repo; only the trial's private key can read them)
+        if: always()
+        run: |
+          touch smoke.jsonl sweep_wh.jsonl
+          tar czf results.tgz smoke.jsonl sweep_wh.jsonl
+          openssl rand -hex 32 > k.bin
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in results.tgz -out results.tgz.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey harness/results_pub.pem -in k.bin -out k.bin.enc
+          rm -f k.bin results.tgz smoke.jsonl sweep_wh.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ttsim-sweep-results-encrypted
+          path: |
+            results.tgz.enc
+            k.bin.enc
+          retention-days: 14
